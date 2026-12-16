@@ -122,7 +122,9 @@ add_definitions(-DSWITCH -D__SWITCH__ -D__RTLD_6XX__)
 set(ARCH "-march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=el0 -fPIC -fvisibility=hidden")
 
 set(_d3hack_c_flags "-g -Wall -Werror -O3 -ffast-math -ffunction-sections -fdata-sections -Wno-format-zero-length ${ARCH} --sysroot=${CMAKE_SYSROOT} ${DEVKITA64_STDLIB_INCLUDE_FLAGS}")
-set(_d3hack_cxx_flags "${_d3hack_c_flags} -fno-rtti -fno-exceptions -fno-asynchronous-unwind-tables -fno-unwind-tables -fno-threadsafe-statics")
+# GCC 16 新增 -Wnon-c-typedef-for-linkage：匿名 struct 用 typedef 命名且带成员函数时报警，
+# 项目里 hook_impl.cpp 等处是这种老写法，纯风格问题不影响正确性，关掉这一个特定警告。
+set(_d3hack_cxx_flags "${_d3hack_c_flags} -fno-rtti -fno-exceptions -fno-asynchronous-unwind-tables -fno-unwind-tables -fno-threadsafe-statics -Wno-non-c-typedef-for-linkage")
 
 set(CMAKE_C_FLAGS "${_d3hack_c_flags}" CACHE STRING "C flags" FORCE)
 set(CMAKE_CXX_FLAGS "${_d3hack_cxx_flags}" CACHE STRING "C++ flags" FORCE)

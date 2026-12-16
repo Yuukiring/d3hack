@@ -1,0 +1,167 @@
+name: Fetch devkitPro Switch toolchain
+
+# 在 GitHub 服务器上从官方源拉取 Windows 版 devkitA64 + libnx，
+# 打包成 7z 分卷上传到本仓库 Releases。绕开国内 IP 被 Cloudflare 拦截的问题。
+# 触发方式：Actions 页面 -> 本工作流 -> Run workflow
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write   # 创建 Release、上传分卷包需要写权限
+
+jobs:
+  fetch-toolchain:
+    runs-on: windows-latest
+
+    steps:
+      - name: 下载 MSYS2 底座（tar.xz）
+        shell: pwsh
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          # 用 tar.xz 而非 sfx.exe：runner 自带 7z 版本太旧，解不了新 SFX 的压缩方法
+          $url = "https://github.com/msys2/MSYS2-installer/releases/download/nightly-x86_64/msys2-base-x86_64-latest.tar.xz"
+          Invoke-WebRequest -Uri $url -OutFile "$env:RUNNER_TEMP\msys2.tar.xz"
+          $size = (Get-Item "$env:RUNNER_TEMP\msys2.tar.xz").Length
+          Write-Host "MSYS2 base downloaded: $size bytes"
+          if ($size -lt 30MB) { throw "MSYS2 download too small, abort" }
+
+      - name: 解压 MSYS2 到 C:\msys64
+        shell: pwsh
+        run: |
+          # GitHub hosted runner 的 C:\msys64 预装了一部分 MSYS2/MinGW 文件，
+          # 直接覆盖会撞 "Can't unlink already-existing object: Permission denied"。
+          # 先把它整体改名让开，再从 tar 解出全新的 msys64。
+          if (Test-Path "C:\msys64") {
+            Rename-Item -Path "C:\msys64" -NewName "msys64-runner-preinstalled"
+            Write-Host "renamed preinstalled C:\msys64 -> C:\msys64-runner-preinstalled"
+          }
+          # 归档内顶层目录就是 msys64/，解到 C:\ 即得 C:\msys64，天然匹配 fstab 的根目录映射
+          tar -xf "$env:RUNNER_TEMP\msys2.tar.xz" -C "C:\"
+          if ($LASTEXITCODE -ne 0) { throw "tar extract failed" }
+          if (-not (Test-Path "C:\msys64\usr\bin\bash.exe")) { throw "msys2 bash not found" }
+          Write-Host "MSYS2 extracted to C:\msys64"
+
+      - name: 配置 devkitPro 软件源
+        shell: pwsh
+        run: |
+          # 不依赖 fstab bind：让 pacman 装到 msys2 默认 /opt/devkitpro，
+          # 装完再复制到 RUNNER_TEMP\devkitPro 打包。
+
+          # devkitPro 官方源；SigLevel=Never 跳过 keyring，CI 环境省心
+          $repo = @(
+            '',
+            '[dkp-libs]',
+            'SigLevel = Never',
+            'Server = https://pkg.devkitpro.org/packages',
+            '',
+            '[dkp-windows]',
+            'SigLevel = Never',
+            'Server = https://pkg.devkitpro.org/packages/windows/$arch/'
+          )
+          $repo | Add-Content -Path "C:\msys64\etc\pacman.conf"
+          Write-Host "--- pacman.conf tail ---"
+          Get-Content "C:\msys64\etc\pacman.conf" | Select-Object -Last 12
+
+      - name: 初始化 pacman（第一次 -Syu）
+        shell: pwsh
+        run: |
+          $bash = "C:\msys64\usr\bin\bash.exe"
+          # 全新 msys2 第一次 -Syu 升级 pacman 自身后要求重启 shell，
+          # 所以这一步允许失败；下一步是全新 shell 再跑一次。
+          & $bash -lc "pacman -Syu --noconfirm"
+          Write-Host "first -Syu exit=$LASTEXITCODE (non-zero is expected on fresh msys2)"
+
+      - name: 安装 switch-dev
+        shell: pwsh
+        run: |
+          $bash = "C:\msys64\usr\bin\bash.exe"
+          & $bash -lc "pacman -Syu --noconfirm"
+          if ($LASTEXITCODE -ne 0) { throw "pacman -Syu (2nd) failed" }
+          # switch-dev 是官方元包：devkitA64 + libnx + portlibs/switch
+          & $bash -lc "pacman -S --noconfirm switch-dev"
+          if ($LASTEXITCODE -ne 0) { throw "pacman switch-dev install failed" }
+          Write-Host "--- installed packages ---"
+          & $bash -lc "pacman -Q | grep -i -E 'devkita64|libnx|newlib|binutils'"
+          Write-Host "--- where gcc landed ---"
+          & $bash -lc "find /opt/devkitpro -name aarch64-none-elf-gcc.exe 2>/dev/null"
+
+      - name: 复制工具链到打包目录
+        shell: pwsh
+        run: |
+          # pacman 默认装到 C:\msys64\opt\devkitpro。
+          # 目标不能用 C:\devkitPro：GitHub windows runner 预装了它，
+          # Copy-Item 会撞 "Container cannot be copied onto existing leaf item"。
+          # 改用 RUNNER_TEMP 下的全新目录，从根上避开预装目录冲突。
+          $src = "C:\msys64\opt\devkitpro"
+          $dst = "$env:RUNNER_TEMP\devkitPro"
+          if (-not (Test-Path "$src\devkitA64\bin\aarch64-none-elf-gcc.exe")) {
+            throw "toolchain not found at $src\devkitA64 - check 'where gcc landed' log"
+          }
+          New-Item -ItemType Directory -Path $dst -Force | Out-Null
+          Copy-Item -Path "$src\*" -Destination $dst -Recurse -Force
+          if (-not (Test-Path "$dst\devkitA64\bin\aarch64-none-elf-gcc.exe")) {
+            throw "copy failed: gcc missing in $dst"
+          }
+          Write-Host "copied toolchain to $dst"
+          Get-ChildItem $dst | Select-Object -ExpandProperty Name
+
+      - name: 验证工具链就位
+        shell: pwsh
+        run: |
+          $root = "$env:RUNNER_TEMP\devkitPro"
+          $gcc = "$root\devkitA64\bin\aarch64-none-elf-gcc.exe"
+          $nx  = "$root\libnx\include\switch\types.h"
+          if (-not (Test-Path $gcc)) { throw "aarch64-none-elf-gcc.exe missing" }
+          if (-not (Test-Path $nx))  { throw "libnx headers missing" }
+          & $gcc --version
+          Write-Host "Toolchain OK"
+
+      - name: 清理缓存并打包
+        shell: pwsh
+        run: |
+          $bash = "C:\msys64\usr\bin\bash.exe"
+          & $bash -lc "pacman -Scc --noconfirm" | Out-Null
+
+          $src = "$env:RUNNER_TEMP\devkitPro"
+          $arc = "$env:RUNNER_TEMP\devkitpro.7z"
+          # 打包前先确认源确实在，避免 7z 静默失败后查不到原因
+          if (-not (Test-Path "$src\devkitA64\bin\aarch64-none-elf-gcc.exe")) {
+            throw "source toolchain missing before packing: $src"
+          }
+          $files = Get-ChildItem $src -Recurse -File
+          Write-Host ("source files: {0}, size: {1} GB" -f $files.Count, [math]::Round((($files | Measure-Object Length -Sum).Sum / 1GB), 2))
+
+          # 关键：不要 `| Out-Null`，让 7z 的完整输出/错误暴露在日志里。
+          # mx=1 大幅降低内存和耗时：工具链多为已编译二进制，压缩率提升有限但 -mx=5 很吃资源。
+          # 每卷 1800MB，低于 GitHub Release 单文件 2GB 上限。
+          $oldEAP = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          & 7z a -t7z -mx=1 -v1800m "$arc" "$src"
+          $code = $LASTEXITCODE
+          $ErrorActionPreference = $oldEAP
+          Write-Host "7z exit code: $code"
+          if ($code -ne 0) { throw "7z failed with exit code $code - see output above" }
+
+          # 分卷文件名是 devkitpro.7z.001 / .002 ...，用 -Filter 正则匹配，别用字符串拼接通配符
+          $parts = @(Get-ChildItem -Path "$env:RUNNER_TEMP" -Filter "devkitpro.7z.*" -ErrorAction SilentlyContinue)
+          Write-Host "parts found: $($parts.Count)"
+          if ($parts.Count -eq 0) {
+            Write-Host "--- RUNNER_TEMP top level ---"
+            Get-ChildItem "$env:RUNNER_TEMP" | Select-Object Name, Length
+            throw "no 7z parts produced"
+          }
+          $parts | Select-Object Name, @{N='MB';E={[math]::Round($_.Length/1MB,1)}}
+
+      - name: 上传到 Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: devkitpro-switch
+          name: devkitPro Switch toolchain (Windows)
+          body: |
+            Auto-built from official devkitPro repos via GitHub Actions.
+
+            Download ALL parts (.7z.001, .7z.002, ...) into ONE folder, then:
+              7z x devkitpro.7z.001
+            Result is a devkitPro folder - place it at D:\devkitPro
+          files: ${{ runner.temp }}/devkitpro.7z.*

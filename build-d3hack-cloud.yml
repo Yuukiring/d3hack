@@ -1,0 +1,61 @@
+name: Build d3hack (cloud)
+
+# 用 devkitPro 官方 Docker 镜像在 GitHub 云端编译，绕开国内被 Cloudflare 封的下载源。
+# 镜像里工具链(devkitA64+libnx)、cmake、python、git 全部预装好，不用碰 pkg.devkitpro.org。
+# 产出打包成 zip 上传 Release；下载解压后把 deploy 内容放到
+#   atmosphere/contents/01001b300b9be000/
+# 本机一个字节的工具链都不用装。
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write   # 创建 Release、上传 zip 需要写权限
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: devkitpro/devkita64:latest   # 工具链预装，走 Docker Hub，不经被封域名
+    steps:
+      - name: 检出源码与子模块
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          path: d3hack
+
+      - name: 诊断工具链与子模块
+        working-directory: d3hack
+        run: |
+          echo "===== devkitPro ====="
+          echo "DEVKITPRO=$DEVKITPRO"
+          aarch64-none-elf-gcc --version | head -1
+          cmake --version | head -1
+          python --version
+          echo "===== submodules ====="
+          ls -l include/toml++/toml.h
+          ls -l source/third_party/imgui/imgui.h
+
+      - name: 编译 (make 一条龙: cmake + build + post-build)
+        working-directory: d3hack
+        run: make
+
+      - name: 检查产物
+        working-directory: d3hack
+        run: find deploy -type f -printf '%p  %k KB\n' | sort
+
+      - name: 打包
+        working-directory: d3hack
+        run: zip -r "$GITHUB_WORKSPACE/d3hack-build.zip" deploy
+
+      - name: 上传到 Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: d3hack-build
+          name: d3hack build (cloud)
+          body: |
+            Built on GitHub Actions with devkitpro/devkita64 (toolchain preinstalled).
+
+            解压 d3hack-build.zip，把 deploy 下的内容放到 Switch SD 卡：
+              atmosphere/contents/01001b300b9be000/
+          files: d3hack-build.zip
